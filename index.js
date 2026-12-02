@@ -176,8 +176,12 @@ const STATE_KEY = Symbol.for("dsh-message-clock.state")
 const state = (globalThis[STATE_KEY] ??= {
   ctx: null,
   paused: new Map(),
+  stopwatches: [],
   routesReady: false,
 })
+// An older load created this object before stopwatches existed; fill the gap.
+if (!Array.isArray(state.stopwatches)) state.stopwatches = []
+if (!(state.paused instanceof Map)) state.paused = new Map()
 const liveCtx = () => state.ctx
 
 export function apply(ctx) {
@@ -189,6 +193,7 @@ export function apply(ctx) {
       `当前时间：${formatLocalTime()}`,
       '这是本条消息（本次模型请求）发起时的本地时间，每一步都会重新采样；用户消息与助手消息在会话日志中的时间戳也以此为准。',
       '定时器：需要提醒用户「X 分钟后」「到某个时刻」做什么，就调用 set_timer（duration 例如 "10m"、"90s"、"1h30m"、或绝对时刻 "15:30"），它在到点时自动把提醒投递到本会话；用 list_timers 查看、cancel_timer 取消。',
+      '计时器（秒表）：用户说「我去做某事，帮我记多久」「计时看我花多少时间」时，调用 start_stopwatch（label 写清在做什么）；用户回来后会在悬浮面板点「完成」，届时你会收到一条通知，里面有用时；用 stop_stopwatch 可以自己停表。',
     ].join('\n'),
   })
 
@@ -358,6 +363,106 @@ export function apply(ctx) {
     },
   })
 
+  // ---- stopwatch (records how long something took) ---
+  const watchesOf = (sessionId) => state.stopwatches.filter((watch) => watch.sessionId === sessionId)
+
+  const elapsedOf = (watch, now = new Date()) =>
+    Math.max(0, Math.round((now.getTime() - Date.parse(watch.startedAt)) / 1000))
+
+  ctx.tools.register({
+    name: 'start_stopwatch',
+    description:
+      '开始为一件"不知道会花多久"的事计时（秒表）：用户说「我去上厕所/吃饭/打电话，帮我记一下用了多久」时调用。' +
+      '它不会在到点时提醒，而是等用户回到悬浮面板点「完成」，届时你会收到一条带用时的通知。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['label'],
+      properties: {
+        label: { type: 'string', description: '在做什么，例如 "上厕所"、"打电话"、"下楼取快递"。' },
+        note: { type: 'string', description: '可选补充，例如和谁、做什么。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'label', 'startedAt', 'localTime'],
+        properties: {
+          id: { type: 'string' },
+          label: { type: 'string' },
+          startedAt: { type: 'string' },
+          localTime: { type: 'string' },
+        },
+      },
+      render(_args, value) {
+        return textOutput(
+          `⏱ 开始计时：${value.label}\n开始于 ${value.localTime}\n用户回来时在悬浮面板点「完成」即可（id ${value.id}）`,
+        )
+      },
+    },
+    async execute(args, exec) {
+      const sessionId = sessionOf(exec)
+      const label = labelOf(args)
+      const note = typeof args?.note === 'string' ? args.note.trim() : ''
+      const startedAt = new Date().toISOString()
+      const watch = {
+        id: `watch-${startedAt.replace(/[-:.TZ]/g, '').slice(0, 14)}-${Math.random().toString(36).slice(2, 8)}`,
+        sessionId,
+        label,
+        note,
+        startedAt,
+      }
+      state.stopwatches.push(watch)
+      return { id: watch.id, label, startedAt, localTime: formatLocalTime(new Date(startedAt)) }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'stop_stopwatch',
+    description: '停表并返回用时。不给 id 时停止本会话最近开始的那一个。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        id: { type: 'string', description: 'start_stopwatch 返回的 id；省略则取最近的。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'label', 'elapsedSeconds', 'startLocal', 'endLocal'],
+        properties: {
+          id: { type: 'string' },
+          label: { type: 'string' },
+          elapsedSeconds: { type: 'number' },
+          startLocal: { type: 'string' },
+          endLocal: { type: 'string' },
+        },
+      },
+      render(_args, value) {
+        return textOutput(`⏱ ${value.label}：用时 ${humanDuration(value.elapsedSeconds)}`)
+      },
+    },
+    async execute(args, exec) {
+      const sessionId = sessionOf(exec)
+      const wanted = typeof args?.id === 'string' ? args.id.trim() : ''
+      const watches = watchesOf(sessionId)
+      const watch = wanted ? watches.find((entry) => entry.id === wanted) : watches[watches.length - 1]
+      if (!watch) throw new Error('没有正在计时的秒表。')
+      const now = new Date()
+      state.stopwatches = state.stopwatches.filter((entry) => entry.id !== watch.id)
+      return {
+        id: watch.id,
+        label: watch.label,
+        elapsedSeconds: elapsedOf(watch, now),
+        startLocal: formatLocalTime(new Date(watch.startedAt)),
+        endLocal: formatLocalTime(now),
+      }
+    },
+  })
+
   // ---- floating panel bridge ---
   // The browser half cannot call host services, so it talks to these same-origin
   // routes: one read (countdown) and one action (pause / resume / cancel). Each
@@ -414,7 +519,7 @@ export function apply(ctx) {
       const url = new URL(String(req.url ?? '/'), 'http://localhost')
       const now = new Date()
 
-      if (url.pathname === '/mc-panel-v2/timers' && req.method === 'GET') {
+      if (url.pathname === '/mc-panel-v3/timers' && req.method === 'GET') {
         const sessionId = url.searchParams.get('sessionId') ?? ''
         if (!sessionId) return sendJson(res, 400, { error: 'missing sessionId' })
         const records = await liveCtx().schedule.list({ sessionId })
@@ -435,10 +540,16 @@ export function apply(ctx) {
           remainingSeconds: entry.remainingSeconds,
           paused: true,
         }))
-        return sendJson(res, 200, { timers: [...frozen, ...running], now: now.getTime() })
+        const watches = watchesOf(sessionId).map((watch) => ({
+          id: watch.id,
+          label: watch.label,
+          startedAt: watch.startedAt,
+          elapsedSeconds: elapsedOf(watch, now),
+        }))
+        return sendJson(res, 200, { timers: [...frozen, ...running], stopwatches: watches, now: now.getTime() })
       }
 
-      if (url.pathname === '/mc-panel-v2/action' && req.method === 'POST') {
+      if (url.pathname === '/mc-panel-v3/action' && req.method === 'POST') {
         let body
         try {
           body = JSON.parse(await readJson(req))
@@ -450,6 +561,35 @@ export function apply(ctx) {
         const action = String(body?.action ?? '')
         if (!sessionId || !id || !action) {
           return sendJson(res, 400, { error: 'sessionId, id and action are required' })
+        }
+
+        if (action === 'finish_watch' || action === 'discard_watch') {
+          const watch = state.stopwatches.find((entry) => entry.id === id && entry.sessionId === sessionId)
+          if (!watch) return sendJson(res, 404, { error: 'stopwatch not found' })
+          const endedAt = new Date()
+          const seconds = elapsedOf(watch, endedAt)
+          state.stopwatches = state.stopwatches.filter((entry) => entry.id !== watch.id)
+          if (action === 'finish_watch') {
+            await notifyModel(
+              sessionId,
+              [
+                '⏱ 用户在悬浮面板上点了「完成」',
+                `事项：${watch.label}${watch.note ? `（${watch.note}）` : ''}`,
+                `用时：${humanDuration(seconds)}（开始 ${formatLocalTime(new Date(watch.startedAt))}，结束 ${formatLocalTime(endedAt)}）`,
+                '请简短确认这次用时并记住它；如果用户之前问过"一般花多久"，可以顺带比较。',
+              ].join('\n'),
+            )
+          } else {
+            await notifyModel(
+              sessionId,
+              [
+                '⏱ 用户放弃了这次计时记录',
+                `事项：${watch.label}，已计时 ${humanDuration(seconds)}，记录已丢弃。`,
+                '简短回应一句即可，不必追问。',
+              ].join('\n'),
+            )
+          }
+          return sendJson(res, 200, { ok: true, action, id, elapsedSeconds: seconds })
         }
         const records = await liveCtx().schedule.list({ sessionId })
         const running = records.filter(isTimer).find((record) => record.id === id)
@@ -527,13 +667,17 @@ export function apply(ctx) {
     }
   }
 
-  // webServer routes belong to the whole process: register them once and let
-  // the handler resolve the live context, so a plugin reload keeps working.
+  // webServer routes belong to the whole process: register them once and route
+  // through the freshest handler, so a plugin reload changes behaviour without
+  // needing a brand-new path.
+  state.panelHandler = panelHandler
+  const dispatch = (req, res) =>
+    state.panelHandler ? state.panelHandler(req, res) : sendJson(res, 503, { error: 'loading' })
   state.routes ??= new Set()
-  for (const path of ['/mc-panel-v2/timers', '/mc-panel-v2/action']) {
+  for (const path of ['/mc-panel-v3/timers', '/mc-panel-v3/action']) {
     if (state.routes.has(path)) continue
     try {
-      ctx.webServer.register({ kind: 'exact', path, handler: panelHandler })
+      ctx.webServer.register({ kind: 'exact', path, handler: dispatch })
       state.routes.add(path)
     } catch {
       // an earlier load already owns this path; its handler uses liveCtx()

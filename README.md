@@ -12,6 +12,7 @@ A clock / timestamp plugin for DeepSeek Harness — the model gets the current l
 | 输入框下方（Client） | `⏱ 09:36:57` 实时时钟，每秒刷新，等宽数字，跟随主题色。 |
 | 每轮对话末尾（Client） | `🕒 09:33:11 → 09:36:57` 该轮的开始/结束本地时间。 |
 | 定时器（Host 工具） | `set_timer` / `list_timers` / `cancel_timer`：模型可以自己定“10 分钟后提醒我”，到点自动把提醒投递回本会话并叫醒模型。 |
+| 计时器（Host 工具） | `start_stopwatch` / `stop_stopwatch`：“我去上个厕所，帮我记多久”——开始计时后不打扰你，你在悬浮面板点「完成」，模型收到用时。 |
 
 - 全部使用 Harness 主题 token（`--dsw-alias-label-secondary`），不写死颜色，深浅色主题自动适配。
 - 读不到时间时**返回 null**，绝不编造时间戳。
@@ -54,7 +55,7 @@ npm i dsh-message-clock
 dsh-message-clock/
 ├── package.json        # manifest：exports / files / dsh.bundle / dsh.client
 ├── cordis.patch.yml    # Loader 插入补丁
-├── index.js            # Host 半：时间上下文 + set_timer/list_timers/cancel_timer 工具
+├── index.js            # Host 半：时间上下文 + 定时器与秒表工具 + 面板 HTTP 桥
 ├── client.js           # Client 半：composer.dock 实时时钟 + chat.turnTail 轮次时间戳
 ├── locale/
 │   ├── en.json         # 插件管理页标题/描述（英文）
@@ -101,6 +102,33 @@ cancel_timer(id: "schedule-…")                   # 取消（不传 id 取消�
 
 触发链路：`set_timer` → `ctx.schedule.create({ after_seconds })` → 到点由宿主把提醒作为一条消息投递回本会话 → 会话被唤醒，模型用你设定的 `reminder` 提醒你。因为走的是宿主的 `schedule` 服务，提醒是**持久化**的：进程重启后仍在，错过的提醒会在下次启动时补发。
 
+## 计时器 / Stopwatch
+
+有些事不知道要花多久（上厕所、打电话、下楼取快递），这时要的不是闹钟，而是**秒表**：
+
+```text
+start_stopwatch(label: "上厕所")            # 开始计时，不会到点提醒
+stop_stopwatch()                            # 模型自己停表（也可指定 id）
+```
+
+开始后，悬浮面板顶部出现一行：
+
+```text
+⏱ 计时中（1）
+上厕所                              00:42
+                          [完成]  [丢弃]
+```
+
+你回来点「完成」，模型会在 1 秒内收到：
+
+```text
+⏱ 用户在悬浮面板上点了「完成」
+事项：上厕所
+用时：4 分 12 秒（开始 15:59:09，结束 16:03:21）
+```
+
+点「丢弃」则作废这条记录。计时**不会**打断你，也不会到点叫你——主动权在你手里。
+
 ## 悬浮倒计时窗 / Floating panel
 
 有定时器在跑时，输入框下方会出现一张固定悬浮卡（也可在右上角收起），每个定时器一行：
@@ -113,7 +141,7 @@ cancel_timer(id: "schedule-…")                   # 取消（不传 id 取消�
 - `✕` 取消：删除定时器。
 - 每个动作都会通过 `ctx.schedule.create({ after_seconds: 1 })` **立刻唤醒会话**，把“用户按了暂停/取消、还剩多久”告诉模型，模型随即追问原因（做完了 / 有事先停）。
 
-链路：Client 组件轮询同源 HTTP（`GET /mc-panel-v2/timers?sessionId=…`），按钮 `POST /mc-panel-v2/action`；两条路由由 Host 半用 `ctx.webServer.register` 挂在 Web GUI 的同一个 origin 上。客户端拿不到 Host 服务，所以只能走这条桥。
+链路：Client 组件轮询同源 HTTP（`GET /mc-panel-v3/timers?sessionId=…`，返回 `{ timers, stopwatches }`），按钮 `POST /mc-panel-v3/action`；两条路由由 Host 半用 `ctx.webServer.register` 挂在 Web GUI 的同一个 origin 上。客户端拿不到 Host 服务，所以只能走这条桥。
 
 ## 已知限制 / Limitations
 
@@ -122,9 +150,16 @@ cancel_timer(id: "schedule-…")                   # 取消（不传 id 取消�
 - 历史消息的**发送时刻**不会进入模型上下文（这是 Harness 的行为，不是本插件能改的）；插件只保证模型知道“现在几点”。
 - 定时器由宿主进程投递：DSH 完全退出期间到点的提醒要等下次启动才补发，不会弹系统通知。
 - 暂停状态只存在内存里：DSH 重启后，被暂停的定时器不会自动恢复（运行中的定时器不受影响，它们是持久化的）。
-- 悬浮窗走 `ctx.webServer` 同源路由，因此只在 Web GUI 里可见。
+- 计时器（秒表）同样只在内存里：DSH 重启会丢掉正在计时的秒表。
+- 悬浮窗走 `ctx.webServer` 同源路由，因此只在 Web GUI 里可见；升级插件后需要刷新页面（F5）才能看到新的面板 UI。
 
 ## 更新记录 / Changelog
+
+### 1.3.0
+
+- 新增计时器（秒表）：`start_stopwatch` / `stop_stopwatch`，适合“记录这件事花了多久”。
+- 悬浮面板新增「计时中」区：实时走秒、`完成` / `丢弃` 两个按钮；点完成后模型立刻收到用时。
+- 面板路由升级到 `/mc-panel-v3`，并改为「路由注册一次 + 每次加载切换活 handler」，解决了重载后旧处理器被进程缓存、改代码不生效的问题。
 
 ### 1.2.0
 

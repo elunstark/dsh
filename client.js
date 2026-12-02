@@ -167,6 +167,7 @@ window.__ModuleLoader__.load({
     function FloatingTimers(props) {
       const sessionId = props && props.sessionId
       const [entries, setEntries] = useState([])
+      const [watches, setWatches] = useState([])
       const [reload, setReload] = useState(0)
       const [busy, setBusy] = useState('')
       const [now, setNow] = useState(() => Date.now())
@@ -177,7 +178,7 @@ window.__ModuleLoader__.load({
         const load = async () => {
           try {
             const response = await fetch(
-              `/mc-panel-v2/timers?sessionId=${encodeURIComponent(sessionId)}`,
+              `/mc-panel-v3/timers?sessionId=${encodeURIComponent(sessionId)}`,
               { cache: 'no-store' },
             )
             if (!response.ok) return
@@ -188,6 +189,12 @@ window.__ModuleLoader__.load({
               (Array.isArray(data.timers) ? data.timers : []).map((entry) => ({
                 ...entry,
                 deadline: base + Number(entry.remainingSeconds || 0) * 1000,
+              })),
+            )
+            setWatches(
+              (Array.isArray(data.stopwatches) ? data.stopwatches : []).map((watch) => ({
+                ...watch,
+                syncAt: base,
               })),
             )
           } catch {
@@ -207,12 +214,12 @@ window.__ModuleLoader__.load({
         return () => clearInterval(timer)
       }, [])
 
-      if (!sessionId || entries.length === 0) return null
+      if (!sessionId || (entries.length === 0 && watches.length === 0)) return null
 
       const act = async (entry, kind) => {
         setBusy(`${entry.id}:${kind}`)
         try {
-          await fetch('/mc-panel-v2/action', {
+          await fetch('/mc-panel-v3/action', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ sessionId, id: entry.id, action: kind }),
@@ -224,9 +231,7 @@ window.__ModuleLoader__.load({
         setReload((value) => value + 1)
       }
 
-      return h(
-        'div',
-        { style: card, 'data-message-clock': 'panel' },
+      const heading = (icon, text) =>
         h(
           'div',
           {
@@ -239,9 +244,80 @@ window.__ModuleLoader__.load({
               marginBottom: '6px',
             },
           },
-          h('span', { 'aria-hidden': true }, '⏰'),
-          `定时器（${entries.length}）`,
-        ),
+          h('span', { 'aria-hidden': true }, icon),
+          text,
+        )
+
+      return h(
+        'div',
+        { style: card, 'data-message-clock': 'panel' },
+        watches.length ? heading('⏱', `计时中（${watches.length}）`) : null,
+        ...watches.map((watch) => {
+          const elapsed =
+            Number(watch.elapsedSeconds || 0) + Math.max(0, Math.round((now - watch.syncAt) / 1000))
+          return h(
+            'div',
+            {
+              key: watch.id,
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '3px 0',
+              },
+            },
+            h(
+              'div',
+              { style: { flex: '1 1 auto', minWidth: 0 } },
+              h(
+                'div',
+                {
+                  style: {
+                    fontSize: '12px',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  },
+                  title: watch.label,
+                },
+                watch.label,
+              ),
+              h(
+                'div',
+                {
+                  style: {
+                    fontSize: '18px',
+                    lineHeight: '22px',
+                    color: 'var(--dsw-alias-brand-primary)',
+                    fontVariantNumeric: 'tabular-nums',
+                  },
+                },
+                countdown(elapsed),
+              ),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                style: action,
+                disabled: busy === `${watch.id}:finish_watch`,
+                onClick: () => act(watch, 'finish_watch'),
+              },
+              '完成',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                style: action,
+                disabled: busy === `${watch.id}:discard_watch`,
+                onClick: () => act(watch, 'discard_watch'),
+              },
+              '丢弃',
+            ),
+          )
+        }),
+        entries.length ? heading('⏰', `定时器（${entries.length}）`) : null,
         ...entries.map((entry) => {
           const left = Math.max(0, Math.round((entry.deadline - now) / 1000))
           return h(
