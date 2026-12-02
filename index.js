@@ -168,9 +168,20 @@ function describeRecord(record, now) {
   }
 }
 
-export const inject = ['systemPrompt', 'tools', 'schedule']
+export const inject = ['systemPrompt', 'tools', 'schedule', 'webServer']
+
+// State that must outlive a plugin reload: the process keeps this bundle
+// mounted, so a fresh module instance reuses the same store.
+const STATE_KEY = Symbol.for("dsh-message-clock.state")
+const state = (globalThis[STATE_KEY] ??= {
+  ctx: null,
+  paused: new Map(),
+  routesReady: false,
+})
+const liveCtx = () => state.ctx
 
 export function apply(ctx) {
+  state.ctx = ctx
   ctx.systemPrompt.context({
     name: 'message-clock',
     order: 60,
@@ -241,7 +252,7 @@ export function apply(ctx) {
         '请用醒目、简短的方式提醒用户这件事已经到时间了；如果用户还需要继续计时，就再调用 set_timer。',
       ].join('\n')
 
-      const record = await ctx.schedule.create(sessionId, {
+      const record = await liveCtx().schedule.create(sessionId, {
         title: `⏰ ${label}`.slice(0, 120),
         prompt,
         after_seconds: seconds,
@@ -295,7 +306,7 @@ export function apply(ctx) {
     },
     async execute(_args, exec) {
       const sessionId = sessionOf(exec)
-      const records = await ctx.schedule.list({ sessionId })
+      const records = await liveCtx().schedule.list({ sessionId })
       const now = new Date()
       const timers = records
         .map((record) => describeRecord(record, now))
@@ -332,7 +343,7 @@ export function apply(ctx) {
     },
     async execute(args, exec) {
       const sessionId = sessionOf(exec)
-      const records = await ctx.schedule.list({ sessionId })
+      const records = await liveCtx().schedule.list({ sessionId })
       const wantedId = typeof args?.id === 'string' ? args.id.trim() : ''
       const wantedTitle = typeof args?.title === 'string' ? args.title.trim() : ''
       const targets = records.filter((record) => {
@@ -341,9 +352,192 @@ export function apply(ctx) {
         return Boolean(wantedTitle) && String(record.title ?? '').includes(wantedTitle)
       })
       for (const target of targets) {
-        await ctx.schedule.delete({ sessionId, id: target.id })
+        await liveCtx().schedule.delete({ sessionId, id: target.id })
       }
       return { cancelled: targets.length, ids: targets.map((target) => target.id) }
     },
   })
+
+  // ---- floating panel bridge ---
+  // The browser half cannot call host services, so it talks to these same-origin
+  // routes: one read (countdown) and one action (pause / resume / cancel). Each
+  // action is echoed back to the model as a one-second schedule, which wakes the
+  // session so the model can ask the user why.
+  const paused = state.paused
+
+  const pausedOf = (sessionId) => paused.get(sessionId) ?? []
+
+  const isTimer = (record) => String(record?.title ?? '').startsWith('⏰')
+
+  const remainingOf = (record, now = new Date()) => {
+    const at = Date.parse(record.scheduledAt)
+    if (!Number.isFinite(at)) return 0
+    return Math.max(0, Math.round((at - now.getTime()) / 1000))
+  }
+
+  const labelOfTitle = (title) => String(title ?? '').replace(/^⏰\s*/, '') || '计时'
+
+  async function notifyModel(sessionId, prompt) {
+    try {
+      await liveCtx().schedule.create(sessionId, { title: '面板操作通知', prompt, after_seconds: 1 })
+    } catch (error) {
+      // A failed echo must not break the click that triggered it.
+      console.warn(`message-clock: notify failed: ${error?.message ?? error}`)
+    }
+  }
+
+  function readJson(req) {
+    return new Promise((resolve, reject) => {
+      let data = ''
+      req.on('data', (chunk) => {
+        data += chunk
+        if (data.length > 1000000) {
+          reject(new Error('body too large'))
+          req.destroy()
+        }
+      })
+      req.on('end', () => resolve(data))
+      req.on('error', reject)
+    })
+  }
+
+  function sendJson(res, status, data) {
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+    })
+    res.end(JSON.stringify(data))
+  }
+
+  const panelHandler = async (req, res) => {
+    try {
+      const url = new URL(String(req.url ?? '/'), 'http://localhost')
+      const now = new Date()
+
+      if (url.pathname === '/mc-panel-v2/timers' && req.method === 'GET') {
+        const sessionId = url.searchParams.get('sessionId') ?? ''
+        if (!sessionId) return sendJson(res, 400, { error: 'missing sessionId' })
+        const records = await liveCtx().schedule.list({ sessionId })
+        const running = records
+          .filter(isTimer)
+          .map((record) => ({
+            id: record.id,
+            label: labelOfTitle(record.title),
+            scheduledAt: record.scheduledAt,
+            remainingSeconds: remainingOf(record, now),
+            paused: false,
+          }))
+          .sort((left, right) => left.remainingSeconds - right.remainingSeconds)
+        const frozen = pausedOf(sessionId).map((entry) => ({
+          id: entry.id,
+          label: entry.label,
+          scheduledAt: entry.scheduledAt,
+          remainingSeconds: entry.remainingSeconds,
+          paused: true,
+        }))
+        return sendJson(res, 200, { timers: [...frozen, ...running], now: now.getTime() })
+      }
+
+      if (url.pathname === '/mc-panel-v2/action' && req.method === 'POST') {
+        let body
+        try {
+          body = JSON.parse(await readJson(req))
+        } catch {
+          return sendJson(res, 400, { error: 'invalid json' })
+        }
+        const sessionId = String(body?.sessionId ?? '')
+        const id = String(body?.id ?? '')
+        const action = String(body?.action ?? '')
+        if (!sessionId || !id || !action) {
+          return sendJson(res, 400, { error: 'sessionId, id and action are required' })
+        }
+        const records = await liveCtx().schedule.list({ sessionId })
+        const running = records.filter(isTimer).find((record) => record.id === id)
+        const frozen = pausedOf(sessionId)
+        const pausedEntry = frozen.find((entry) => entry.id === id)
+
+        if (action === 'pause') {
+          if (!running) return sendJson(res, 404, { error: 'timer not found' })
+          const remainingSeconds = remainingOf(running)
+          const label = labelOfTitle(running.title)
+          await liveCtx().schedule.delete({ sessionId, id: running.id })
+          frozen.push({
+            id: running.id,
+            label,
+            scheduledAt: running.scheduledAt,
+            prompt: running.prompt,
+            remainingSeconds,
+          })
+          paused.set(sessionId, frozen)
+          await notifyModel(
+            sessionId,
+            [
+              '⏰ 用户在悬浮面板上按了「暂停」',
+              `定时器：${label}，暂停时还剩 ${humanDuration(remainingSeconds)}（原定 ${formatLocalTime(new Date(running.scheduledAt))}）。`,
+              '请立刻问用户为什么暂停：是这件事需要稍后再继续，还是临时有事、暂时不想做了？',
+              '如果用户说要继续，就按剩余时间重建定时器；如果说不做了，就确认取消。',
+            ].join('\n'),
+          )
+          return sendJson(res, 200, { ok: true, action, id, remainingSeconds })
+        }
+
+        if (action === 'resume') {
+          if (!pausedEntry) return sendJson(res, 404, { error: 'paused timer not found' })
+          const seconds = Math.max(1, pausedEntry.remainingSeconds)
+          const record = await liveCtx().schedule.create(sessionId, {
+            title: `⏰ ${pausedEntry.label}`.slice(0, 120),
+            prompt: pausedEntry.prompt || `定时器到点：${pausedEntry.label}。请立刻提醒用户。`,
+            after_seconds: seconds,
+          })
+          paused.set(sessionId, frozen.filter((entry) => entry.id !== id))
+          await notifyModel(
+            sessionId,
+            [
+              '⏰ 用户在悬浮面板上按了「继续」',
+              `定时器：${pausedEntry.label}，剩余 ${humanDuration(seconds)}，新到点时间 ${formatLocalTime(new Date(record.scheduledAt))}。`,
+            ].join('\n'),
+          )
+          return sendJson(res, 200, { ok: true, action, id: record.id, remainingSeconds: seconds })
+        }
+
+        if (action === 'cancel') {
+          if (!running && !pausedEntry) return sendJson(res, 404, { error: 'timer not found' })
+          const label = running ? labelOfTitle(running.title) : pausedEntry.label
+          const remaining = running ? remainingOf(running) : pausedEntry.remainingSeconds
+          if (running) await liveCtx().schedule.delete({ sessionId, id: running.id })
+          if (pausedEntry) paused.set(sessionId, frozen.filter((entry) => entry.id !== id))
+          await notifyModel(
+            sessionId,
+            [
+              '⏰ 用户在悬浮面板上按了「取消」',
+              `定时器：${label}，取消时还剩 ${humanDuration(remaining)}。`,
+              '请立刻问用户为什么取消：是这件事已经做完了（那就当作完成），还是临时有事、暂时不做了？',
+              '问清楚后简短记录一句结论即可，不要重新设定定时器，除非用户明确要求。',
+            ].join('\n'),
+          )
+          return sendJson(res, 200, { ok: true, action, id })
+        }
+
+        return sendJson(res, 400, { error: `unknown action ${action}` })
+      }
+
+      return sendJson(res, 404, { error: 'not found' })
+    } catch (error) {
+      return sendJson(res, 500, { error: String(error?.message ?? error) })
+    }
+  }
+
+  // webServer routes belong to the whole process: register them once and let
+  // the handler resolve the live context, so a plugin reload keeps working.
+  state.routes ??= new Set()
+  for (const path of ['/mc-panel-v2/timers', '/mc-panel-v2/action']) {
+    if (state.routes.has(path)) continue
+    try {
+      ctx.webServer.register({ kind: 'exact', path, handler: panelHandler })
+      state.routes.add(path)
+    } catch {
+      // an earlier load already owns this path; its handler uses liveCtx()
+    }
+  }
+
 }

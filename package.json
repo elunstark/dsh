@@ -1,6 +1,6 @@
 {
   "name": "dsh-message-clock",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
   "description": "Current local time in every model step plus timestamps in the Chat UI.",
   "keywords": [

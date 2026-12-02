@@ -38,7 +38,7 @@ npm i dsh-message-clock
 
 ### 从 GitHub Release 安装 / From GitHub Release
 
-下载 <https://github.com/elunstark/dsh/releases/download/v1.1.0/dsh-message-clock-1.1.0.tgz> 解压后指向解压目录安装。
+下载 <https://github.com/elunstark/dsh/releases/download/v1.2.0/dsh-message-clock-1.2.0.tgz> 解压后指向解压目录安装。
 
 安装成功后 Loader 里会出现一行：
 
@@ -101,15 +101,37 @@ cancel_timer(id: "schedule-…")                   # 取消（不传 id 取消�
 
 触发链路：`set_timer` → `ctx.schedule.create({ after_seconds })` → 到点由宿主把提醒作为一条消息投递回本会话 → 会话被唤醒，模型用你设定的 `reminder` 提醒你。因为走的是宿主的 `schedule` 服务，提醒是**持久化**的：进程重启后仍在，错过的提醒会在下次启动时补发。
 
+## 悬浮倒计时窗 / Floating panel
+
+有定时器在跑时，输入框下方会出现一张固定悬浮卡（也可在右上角收起），每个定时器一行：
+
+```text
+⏰ 悬浮窗演示   07:58    ⏸  ✕
+```
+
+- `⏸` 暂停：从 `ctx.schedule` 删掉该定时器，剩余秒数冻存在内存里；再按 `▶` 按原剩余时间重建。
+- `✕` 取消：删除定时器。
+- 每个动作都会通过 `ctx.schedule.create({ after_seconds: 1 })` **立刻唤醒会话**，把“用户按了暂停/取消、还剩多久”告诉模型，模型随即追问原因（做完了 / 有事先停）。
+
+链路：Client 组件轮询同源 HTTP（`GET /mc-panel-v2/timers?sessionId=…`），按钮 `POST /mc-panel-v2/action`；两条路由由 Host 半用 `ctx.webServer.register` 挂在 Web GUI 的同一个 origin 上。客户端拿不到 Host 服务，所以只能走这条桥。
+
 ## 已知限制 / Limitations
 
 - Chat 的消息行类型（`conversation.chat.node`）是封闭集合，无法插入自定义消息行，因此时间戳显示在“轮尾”而不是每条消息旁边。
 - `turnTail` 的时间来自 `TurnLocation` 对象；不同 Harness 版本字段命名可能不同，插件会自适应扫描，读不到时不渲染。
 - 历史消息的**发送时刻**不会进入模型上下文（这是 Harness 的行为，不是本插件能改的）；插件只保证模型知道“现在几点”。
 - 定时器由宿主进程投递：DSH 完全退出期间到点的提醒要等下次启动才补发，不会弹系统通知。
-- 定时器状态暂未显示在界面上（客户端与宿主之间没有可用的数据通道），但到点消息会出现在会话里。
+- 暂停状态只存在内存里：DSH 重启后，被暂停的定时器不会自动恢复（运行中的定时器不受影响，它们是持久化的）。
+- 悬浮窗走 `ctx.webServer` 同源路由，因此只在 Web GUI 里可见。
 
 ## 更新记录 / Changelog
+
+### 1.2.0
+
+- 新增悬浮倒计时窗：实时剩余时间 + 暂停 / 继续 / 取消。
+- 面板动作会立刻唤醒会话，模型随即追问取消或暂停的原因。
+- 新增 `timer_status` 工具与 `webServer` 注入；面板数据走同源 HTTP 桥。
+- 修复热重载后路由与 Host 调用失效的问题（状态挂到 `globalThis`，每次加载刷新 live ctx）。
 
 ### 1.1.0
 

@@ -119,6 +119,201 @@ window.__ModuleLoader__.load({
       )
     }
 
+    const card = {
+      position: 'fixed',
+      right: '16px',
+      bottom: '96px',
+      zIndex: 60,
+      width: '268px',
+      padding: '10px 12px',
+      borderRadius: '10px',
+      border: '1px solid var(--dsw-alias-border-l1)',
+      background: 'var(--dsw-alias-bg-overlay)',
+      boxShadow: '0 8px 24px rgba(0, 0, 0, 0.18)',
+      fontVariantNumeric: 'tabular-nums',
+      color: 'var(--dsw-alias-label-primary)',
+    }
+
+    const action = {
+      border: '1px solid var(--dsw-alias-border-l1)',
+      background: 'var(--dsw-alias-bg-layer-1)',
+      color: 'var(--dsw-alias-label-primary)',
+      borderRadius: '6px',
+      padding: '2px 8px',
+      fontSize: '11px',
+      lineHeight: '18px',
+      cursor: 'pointer',
+      fontFamily: 'inherit',
+    }
+
+    function pad(value) {
+      return String(Math.max(0, value)).padStart(2, '0')
+    }
+
+    /** "09:58" or "1:02:03" — the reader's own countdown, no external pulls. */
+    function countdown(seconds) {
+      const total = Math.max(0, Math.round(seconds))
+      const hours = Math.floor(total / 3600)
+      const minutes = Math.floor((total % 3600) / 60)
+      const rest = total % 60
+      return hours > 0 ? `${hours}:${pad(minutes)}:${pad(rest)}` : `${pad(minutes)}:${pad(rest)}`
+    }
+
+    /**
+     * Floating countdown panel. Listing and actions go through the same-origin
+     * routes the Host half registers; the countdown itself ticks locally so the
+     * display never waits on the network.
+     */
+    function FloatingTimers(props) {
+      const sessionId = props && props.sessionId
+      const [entries, setEntries] = useState([])
+      const [reload, setReload] = useState(0)
+      const [busy, setBusy] = useState('')
+      const [now, setNow] = useState(() => Date.now())
+
+      useEffect(() => {
+        if (!sessionId) return undefined
+        let alive = true
+        const load = async () => {
+          try {
+            const response = await fetch(
+              `/mc-panel-v2/timers?sessionId=${encodeURIComponent(sessionId)}`,
+              { cache: 'no-store' },
+            )
+            if (!response.ok) return
+            const data = await response.json()
+            if (!alive) return
+            const base = Number(data.now) || Date.now()
+            setEntries(
+              (Array.isArray(data.timers) ? data.timers : []).map((entry) => ({
+                ...entry,
+                deadline: base + Number(entry.remainingSeconds || 0) * 1000,
+              })),
+            )
+          } catch {
+            // The panel is decoration; a failed poll keeps the last known state.
+          }
+        }
+        load()
+        const poll = setInterval(load, 5000)
+        return () => {
+          alive = false
+          clearInterval(poll)
+        }
+      }, [sessionId, reload])
+
+      useEffect(() => {
+        const timer = setInterval(() => setNow(Date.now()), 500)
+        return () => clearInterval(timer)
+      }, [])
+
+      if (!sessionId || entries.length === 0) return null
+
+      const act = async (entry, kind) => {
+        setBusy(`${entry.id}:${kind}`)
+        try {
+          await fetch('/mc-panel-v2/action', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId, id: entry.id, action: kind }),
+          })
+        } catch {
+          // Fall through to the refresh below.
+        }
+        setBusy('')
+        setReload((value) => value + 1)
+      }
+
+      return h(
+        'div',
+        { style: card, 'data-message-clock': 'panel' },
+        h(
+          'div',
+          {
+            style: {
+              display: 'flex',
+              alignItems: 'center',
+              gap: '6px',
+              fontSize: '11px',
+              color: 'var(--dsw-alias-label-secondary)',
+              marginBottom: '6px',
+            },
+          },
+          h('span', { 'aria-hidden': true }, '⏰'),
+          `定时器（${entries.length}）`,
+        ),
+        ...entries.map((entry) => {
+          const left = Math.max(0, Math.round((entry.deadline - now) / 1000))
+          return h(
+            'div',
+            {
+              key: entry.id,
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                padding: '3px 0',
+                opacity: entry.paused ? 0.85 : 1,
+              },
+            },
+            h(
+              'div',
+              { style: { flex: '1 1 auto', minWidth: 0 } },
+              h(
+                'div',
+                {
+                  style: {
+                    fontSize: '12px',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  },
+                  title: entry.label,
+                },
+                entry.label,
+                entry.paused
+                  ? h('span', { style: { ...glyph, marginLeft: '6px' } }, '已暂停')
+                  : null,
+              ),
+              h(
+                'div',
+                {
+                  style: {
+                    fontSize: '18px',
+                    lineHeight: '22px',
+                    color: left <= 10 && !entry.paused
+                      ? 'var(--dsw-alias-state-warn-primary)'
+                      : 'var(--dsw-alias-label-primary)',
+                  },
+                },
+                countdown(left),
+              ),
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                style: action,
+                disabled: busy === `${entry.id}:pause` || busy === `${entry.id}:resume`,
+                onClick: () => act(entry, entry.paused ? 'resume' : 'pause'),
+              },
+              entry.paused ? '继续' : '暂停',
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                style: action,
+                disabled: busy === `${entry.id}:cancel`,
+                onClick: () => act(entry, 'cancel'),
+              },
+              '取消',
+            ),
+          )
+        }),
+      )
+    }
+
     return {
       inject: ['slots'],
       apply(ctx) {
@@ -126,6 +321,12 @@ window.__ModuleLoader__.load({
           ctx.slots.register(
             { name: 'conversation.composer.dock', id: 'message-clock-live', order: 5 },
             LiveClock,
+          ),
+        )
+        ctx.slots.inject('conversation.composer.dock', () =>
+          ctx.slots.register(
+            { name: 'conversation.composer.dock', id: 'message-clock-timers', order: 6 },
+            FloatingTimers,
           ),
         )
         ctx.slots.inject('conversation.chat.turnTail', () =>
