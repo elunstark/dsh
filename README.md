@@ -11,6 +11,7 @@ A clock / timestamp plugin for DeepSeek Harness — the model gets the current l
 | 运行时上下文（Host） | 每次装配模型请求时注入一行 `当前时间：2026-11-01 周日 09:36:47 UTC+08:00 [Asia/Shanghai] (epoch 1793497007)`，每一步重新采样，不会缓存旧时间。 |
 | 输入框下方（Client） | `⏱ 09:36:57` 实时时钟，每秒刷新，等宽数字，跟随主题色。 |
 | 每轮对话末尾（Client） | `🕒 09:33:11 → 09:36:57` 该轮的开始/结束本地时间。 |
+| 定时器（Host 工具） | `set_timer` / `list_timers` / `cancel_timer`：模型可以自己定“10 分钟后提醒我”，到点自动把提醒投递回本会话并叫醒模型。 |
 
 - 全部使用 Harness 主题 token（`--dsw-alias-label-secondary`），不写死颜色，深浅色主题自动适配。
 - 读不到时间时**返回 null**，绝不编造时间戳。
@@ -37,7 +38,7 @@ npm i dsh-message-clock
 
 ### 从 GitHub Release 安装 / From GitHub Release
 
-下载 <https://github.com/elunstark/dsh/releases/download/v1.0.0/dsh-message-clock-1.0.0.tgz> 解压后指向解压目录安装。
+下载 <https://github.com/elunstark/dsh/releases/download/v1.1.0/dsh-message-clock-1.1.0.tgz> 解压后指向解压目录安装。
 
 安装成功后 Loader 里会出现一行：
 
@@ -53,7 +54,7 @@ npm i dsh-message-clock
 dsh-message-clock/
 ├── package.json        # manifest：exports / files / dsh.bundle / dsh.client
 ├── cordis.patch.yml    # Loader 插入补丁
-├── index.js            # Host 半：ctx.systemPrompt.context 注入时间
+├── index.js            # Host 半：时间上下文 + set_timer/list_timers/cancel_timer 工具
 ├── client.js           # Client 半：composer.dock 实时时钟 + chat.turnTail 轮次时间戳
 ├── locale/
 │   ├── en.json         # 插件管理页标题/描述（英文）
@@ -84,13 +85,37 @@ Client 半（`client.js`）注册两个 Slot：
 - `conversation.composer.dock` → `message-clock-live`
 - `conversation.chat.turnTail` → `message-clock-turn`
 
+## 定时器 / Timers
+
+模型可以自己定闹钟，不需要你手动操作：
+
+```text
+set_timer(duration: "10m", label: "泡面")
+set_timer(duration: "15:30", label: "开会")     # 下一个 15:30
+set_timer(duration: "1h30m", label: "炖汤")
+list_timers()                                    # 看还有哪些在跑
+cancel_timer(id: "schedule-…")                   # 取消（不传 id 取消全部）
+```
+
+`duration` 支持 `90s` / `10m` / `1h30m` / `2 小时` / `25`（纯数字=分钟），也支持绝对时刻 `15:30`、`2026-12-03 09:00`。
+
+触发链路：`set_timer` → `ctx.schedule.create({ after_seconds })` → 到点由宿主把提醒作为一条消息投递回本会话 → 会话被唤醒，模型用你设定的 `reminder` 提醒你。因为走的是宿主的 `schedule` 服务，提醒是**持久化**的：进程重启后仍在，错过的提醒会在下次启动时补发。
+
 ## 已知限制 / Limitations
 
 - Chat 的消息行类型（`conversation.chat.node`）是封闭集合，无法插入自定义消息行，因此时间戳显示在“轮尾”而不是每条消息旁边。
 - `turnTail` 的时间来自 `TurnLocation` 对象；不同 Harness 版本字段命名可能不同，插件会自适应扫描，读不到时不渲染。
 - 历史消息的**发送时刻**不会进入模型上下文（这是 Harness 的行为，不是本插件能改的）；插件只保证模型知道“现在几点”。
+- 定时器由宿主进程投递：DSH 完全退出期间到点的提醒要等下次启动才补发，不会弹系统通知。
+- 定时器状态暂未显示在界面上（客户端与宿主之间没有可用的数据通道），但到点消息会出现在会话里。
 
 ## 更新记录 / Changelog
+
+### 1.1.0
+
+- 新增 Host 工具：`set_timer` / `list_timers` / `cancel_timer`，模型可自行设定闹钟式定时器。
+- 定时器走宿主 `schedule` 服务：绑定当前会话、持久化、到点自动投递提醒并唤醒会话。
+- 运行时上下文补充定时器用法说明；`inject` 增加 `tools`、`schedule`。
 
 ### 1.0.1
 

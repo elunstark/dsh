@@ -1,6 +1,11 @@
 /**
- * Host half of the message clock: publishes the current local time as runtime
- * context so every model step (every message the model answers) is stamped.
+ * Host half of the message clock.
+ *
+ * 1. Publishes the current local time as runtime context, so every model step
+ *    (every message the model answers) is stamped with "now".
+ * 2. Adds timer tools (`set_timer` / `list_timers` / `cancel_timer`) that wrap
+ *    the host `schedule` service: the reminder is durable, bound to the current
+ *    session, and fires even after a restart.
  */
 
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
@@ -23,7 +28,147 @@ export function formatLocalTime(date = new Date()) {
   return `${day} ${WEEKDAYS[date.getDay()]} ${clock} ${offset} [${zone}] (epoch ${Math.floor(date.getTime() / 1000)})`
 }
 
-export const inject = ['systemPrompt']
+/** "12:34:56" */
+function clockOf(date) {
+  return `${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`
+}
+
+/** Human readable duration, e.g. 3720 -> "1 小时 2 分钟". */
+function humanDuration(seconds) {
+  const total = Math.round(seconds)
+  const parts = []
+  const units = [
+    ['天', 86400],
+    ['小时', 3600],
+    ['分钟', 60],
+    ['秒', 1],
+  ]
+  let rest = total
+  for (const [name, size] of units) {
+    if (rest >= size) {
+      const count = Math.floor(rest / size)
+      rest -= count * size
+      parts.push(`${count} ${name}`)
+    }
+  }
+  return parts.join(' ') || '0 秒'
+}
+
+const UNIT_SECONDS = {
+  s: 1,
+  sec: 1,
+  secs: 1,
+  second: 1,
+  seconds: 1,
+  秒: 1,
+  m: 60,
+  min: 60,
+  mins: 60,
+  minute: 60,
+  minutes: 60,
+  分: 60,
+  分钟: 60,
+  h: 3600,
+  hr: 3600,
+  hrs: 3600,
+  hour: 3600,
+  hours: 3600,
+  小时: 3600,
+  时: 3600,
+  d: 86400,
+  day: 86400,
+  days: 86400,
+  天: 86400,
+}
+
+/**
+ * Parse a delay written the way people type it: "10m", "90s", "1h30m",
+ * "1.5小时", "25". A bare number means minutes. Returns seconds (integer >= 1).
+ */
+export function parseDelay(input) {
+  const text = String(input ?? '').trim().toLowerCase().replace(/\s+/g, ' ')
+  if (!text) throw new Error('必须给出时间，例如 "10m"（10 分钟）、"90s"、"1h30m"、"2 小时"。')
+  if (/^\d+(\.\d+)?$/.test(text)) {
+    return Math.max(1, Math.round(Number(text) * 60))
+  }
+  const pattern = /(\d+(?:\.\d+)?)\s*([a-z\u4e00-\u9fa5]+)/g
+  let total = 0
+  let matched = 0
+  let cursor = 0
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    if (match.index !== cursor && text.slice(cursor, match.index).trim() !== '') {
+      throw new Error(`看不懂 "${input}"，请用 "10m"、"90s"、"1h30m" 这样的写法。`)
+    }
+    cursor = match.index + match[0].length
+    const unit = UNIT_SECONDS[match[2]]
+    if (!unit) {
+      throw new Error(`不认识单位 "${match[2]}"，可用 s/m/h/d（秒/分/时/天）。`)
+    }
+    total += Number(match[1]) * unit
+    matched += 1
+  }
+  if (matched === 0 || text.slice(cursor).trim() !== '') {
+    throw new Error(`看不懂 "${input}"，请用 "10m"、"90s"、"1h30m" 这样的写法。`)
+  }
+  return Math.max(1, Math.round(total))
+}
+
+/** Parse "HH:mm" / "HH:mm:ss" / "YYYY-MM-DD HH:mm" into a future Date. */
+export function parseClock(input, now = new Date()) {
+  const text = String(input ?? '').trim().replace(/\s+/g, ' ')
+  let match = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(text)
+  if (match) {
+    const target = new Date(now)
+    target.setSeconds(match[3] ? Number(match[3]) : 0, 0)
+    target.setHours(Number(match[1]), Number(match[2]))
+    if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1)
+    return target
+  }
+  match = /^(\d{4})-(\d{1,2})-(\d{1,2})[ t](\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(text)
+  if (match) {
+    const target = new Date(
+      Number(match[1]),
+      Number(match[2]) - 1,
+      Number(match[3]),
+      Number(match[4]),
+      Number(match[5]),
+      match[6] ? Number(match[6]) : 0,
+      0,
+    )
+    if (Number.isNaN(target.getTime())) throw new Error(`不存在的时刻 "${input}"。`)
+    if (target.getTime() <= now.getTime()) {
+      throw new Error(`"${input}" 已经过去了，请给一个未来的时刻。`)
+    }
+    return target
+  }
+  throw new Error(`看不懂时刻 "${input}"，请用 "15:30"（下一个 15:30）或 "2026-12-03 09:00"。`)
+}
+
+const labelOf = (args) => (typeof args?.label === 'string' && args.label.trim() ? args.label.trim() : '计时提醒')
+
+function sessionOf(exec) {
+  const id = exec?.agent?.id
+  if (!id) throw new Error('当前没有会话，无法绑定定时器。')
+  return id
+}
+
+function textOutput(text) {
+  return [{ type: 'text', text }]
+}
+
+function describeRecord(record, now) {
+  const scheduled = Date.parse(record.scheduledAt)
+  const left = Number.isFinite(scheduled) ? Math.max(0, Math.round((scheduled - now.getTime()) / 1000)) : 0
+  return {
+    id: record.id,
+    title: record.title,
+    scheduledAt: record.scheduledAt,
+    localTime: Number.isFinite(scheduled) ? formatLocalTime(new Date(scheduled)) : record.scheduledAt,
+    remainingSeconds: left,
+  }
+}
+
+export const inject = ['systemPrompt', 'tools', 'schedule']
 
 export function apply(ctx) {
   ctx.systemPrompt.context({
@@ -32,6 +177,173 @@ export function apply(ctx) {
     text: () => [
       `当前时间：${formatLocalTime()}`,
       '这是本条消息（本次模型请求）发起时的本地时间，每一步都会重新采样；用户消息与助手消息在会话日志中的时间戳也以此为准。',
+      '定时器：需要提醒用户「X 分钟后」「到某个时刻」做什么，就调用 set_timer（duration 例如 "10m"、"90s"、"1h30m"、或绝对时刻 "15:30"），它在到点时自动把提醒投递到本会话；用 list_timers 查看、cancel_timer 取消。',
     ].join('\n'),
+  })
+
+  ctx.tools.register({
+    name: 'set_timer',
+    description:
+      '设定一个到点自动提醒的定时器（绑定当前会话，持久化，重启后仍然有效）。' +
+      'duration 支持 "10m"、"90s"、"1h30m"、"2 小时"、"25"（纯数字=分钟），也支持绝对时刻 "15:30" 或 "2026-12-03 09:00"。' +
+      '到点时系统会把 reminder 作为消息投递到本会话，从而自动叫醒你提醒用户。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['duration'],
+      properties: {
+        duration: { type: 'string', description: '多久之后 / 什么时刻，例如 "10m"、"90s"、"1h30m"、"15:30"。' },
+        label: { type: 'string', description: '这个定时器的用途，例如 "泡面"、"开会"。' },
+        reminder: { type: 'string', description: '到点时希望我说的话；省略则使用默认提醒文案。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'scheduledAt', 'localTime', 'remainingSeconds', 'label'],
+        properties: {
+          id: { type: 'string' },
+          label: { type: 'string' },
+          scheduledAt: { type: 'string' },
+          localTime: { type: 'string' },
+          remainingSeconds: { type: 'number' },
+        },
+      },
+      render(_args, value) {
+        return textOutput(
+          `⏰ 定时器已启动：${value.label}\n到点时间：${value.localTime}\n还剩 ${humanDuration(value.remainingSeconds)}（id ${value.id}）`,
+        )
+      },
+    },
+    async execute(args, exec) {
+      const sessionId = sessionOf(exec)
+      const now = new Date()
+      const raw = String(args?.duration ?? '').trim()
+      const label = labelOf(args)
+      let afterSeconds
+      let at
+      try {
+        afterSeconds = parseDelay(raw)
+      } catch {
+        at = parseClock(raw, now)
+      }
+      const fireAt = at ?? new Date(now.getTime() + afterSeconds * 1000)
+      const seconds = Math.max(1, Math.round((fireAt.getTime() - now.getTime()) / 1000))
+      const reminder =
+        typeof args?.reminder === 'string' && args.reminder.trim()
+          ? args.reminder.trim()
+          : `定时器到点：${label}。请立刻提醒用户。`
+      const prompt = [
+        '⏰ 定时器到点',
+        `设定：${label}（${humanDuration(seconds)}，设定于 ${formatLocalTime(now)}）`,
+        `要求：${reminder}`,
+        '请用醒目、简短的方式提醒用户这件事已经到时间了；如果用户还需要继续计时，就再调用 set_timer。',
+      ].join('\n')
+
+      const record = await ctx.schedule.create(sessionId, {
+        title: `⏰ ${label}`.slice(0, 120),
+        prompt,
+        after_seconds: seconds,
+      })
+      const scheduled = Date.parse(record.scheduledAt)
+      const value = {
+        id: record.id,
+        label,
+        scheduledAt: record.scheduledAt,
+        localTime: Number.isFinite(scheduled) ? formatLocalTime(new Date(scheduled)) : record.scheduledAt,
+        remainingSeconds: seconds,
+      }
+      return value
+    },
+  })
+
+  ctx.tools.register({
+    name: 'list_timers',
+    description: '列出当前会话里所有待触发的提醒/定时器（含本插件设定的与其他方式设定的），按到点时间排序。',
+    parameters: { type: 'object', additionalProperties: false, properties: {} },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['timers'],
+        properties: {
+          timers: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                id: { type: 'string' },
+                title: { type: 'string' },
+                scheduledAt: { type: 'string' },
+                localTime: { type: 'string' },
+                remainingSeconds: { type: 'number' },
+              },
+            },
+          },
+        },
+      },
+      render(_args, value) {
+        if (!value.timers.length) return textOutput('当前会话没有待触发的定时器。')
+        return textOutput(
+          value.timers
+            .map((item) => `• ${item.title} — ${item.localTime}（还剩 ${humanDuration(item.remainingSeconds)}，id ${item.id}）`)
+            .join('\n'),
+        )
+      },
+    },
+    async execute(_args, exec) {
+      const sessionId = sessionOf(exec)
+      const records = await ctx.schedule.list({ sessionId })
+      const now = new Date()
+      const timers = records
+        .map((record) => describeRecord(record, now))
+        .sort((left, right) => left.remainingSeconds - right.remainingSeconds)
+      return { timers }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'cancel_timer',
+    description: '取消一个定时器。不传 id 时取消当前会话里所有提醒，否则只取消匹配的那一个（可传 id 或标题/标签片段）。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        id: { type: 'string', description: 'list_timers 返回的 id。' },
+        title: { type: 'string', description: '按标题/标签片段匹配。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['cancelled', 'ids'],
+        properties: {
+          cancelled: { type: 'number' },
+          ids: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      render(_args, value) {
+        if (!value.cancelled) return textOutput('没有找到匹配的定时器。')
+        return textOutput(`已取消 ${value.cancelled} 个定时器：${value.ids.join(', ')}`)
+      },
+    },
+    async execute(args, exec) {
+      const sessionId = sessionOf(exec)
+      const records = await ctx.schedule.list({ sessionId })
+      const wantedId = typeof args?.id === 'string' ? args.id.trim() : ''
+      const wantedTitle = typeof args?.title === 'string' ? args.title.trim() : ''
+      const targets = records.filter((record) => {
+        if (!wantedId && !wantedTitle) return true
+        if (wantedId && record.id === wantedId) return true
+        return Boolean(wantedTitle) && String(record.title ?? '').includes(wantedTitle)
+      })
+      for (const target of targets) {
+        await ctx.schedule.delete({ sessionId, id: target.id })
+      }
+      return { cancelled: targets.length, ids: targets.map((target) => target.id) }
+    },
   })
 }
