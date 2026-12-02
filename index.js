@@ -33,6 +33,29 @@ function clockOf(date) {
   return `${two(date.getHours())}:${two(date.getMinutes())}:${two(date.getSeconds())}`
 }
 
+/** Plain text of one logged message, whatever block shape it uses. */
+function textOfMessage(message) {
+  if (!message) return ''
+  if (typeof message.text === 'string') return message.text
+  const blocks = Array.isArray(message.content) ? message.content : []
+  const parts = []
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') continue
+    if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+    else if (block.type === 'image') parts.push('[图片]')
+    else if (block.type === 'file') parts.push('[文件]')
+    else if (block.type === 'tool-call') parts.push(`[调用 ${block.name ?? '工具'}]`)
+  }
+  return parts.join(' ')
+}
+
+/** One-line excerpt for tool output. */
+function previewOf(text) {
+  const flat = String(text ?? '').replace(/\s+/g, ' ').trim()
+  if (flat.length <= 60) return flat
+  return `${flat.slice(0, 60)}…`
+}
+
 /** Human readable duration, e.g. 3720 -> "1 小时 2 分钟". */
 function humanDuration(seconds) {
   const total = Math.round(seconds)
@@ -168,7 +191,7 @@ function describeRecord(record, now) {
   }
 }
 
-export const inject = ['systemPrompt', 'tools', 'schedule', 'webServer']
+export const inject = ['systemPrompt', 'tools', 'schedule', 'webServer', 'sessionPersistence']
 
 // State that must outlive a plugin reload: the process keeps this bundle
 // mounted, so a fresh module instance reuses the same store.
@@ -194,6 +217,7 @@ export function apply(ctx) {
       '这是本条消息（本次模型请求）发起时的本地时间，每一步都会重新采样；用户消息与助手消息在会话日志中的时间戳也以此为准。',
       '定时器：需要提醒用户「X 分钟后」「到某个时刻」做什么，就调用 set_timer（duration 例如 "10m"、"90s"、"1h30m"、或绝对时刻 "15:30"），它在到点时自动把提醒投递到本会话；用 list_timers 查看、cancel_timer 取消。',
       '计时器（秒表）：用户说「我去做某事，帮我记多久」「计时看我花多少时间」时，调用 start_stopwatch（label 写清在做什么）；用户回来后会在悬浮面板点「完成」，届时你会收到一条通知，里面有用时；用 stop_stopwatch 可以自己停表。',
+      '历史消息时间：用户问「我们刚才几点说的」「这事做了多久」这类需要具体时刻的问题时，调用 message_times 取本会话最近几条消息的真实时间戳，不要凭空猜测。',
     ].join('\n'),
   })
 
@@ -463,6 +487,92 @@ export function apply(ctx) {
     },
   })
 
+  ctx.tools.register({
+    name: 'message_times',
+    description:
+      '查看本会话最近若干条消息各自的时间戳（用户消息与我的回复），来自会话日志的真实记录。' +
+      '用于回答「我们刚才几点说的」「这件事你什么时候开始做的」「上次对话隔了多久」这类需要精确时刻的问题。',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        limit: { type: 'number', description: '返回最近多少条消息，1-50，默认 12。' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['messages', 'nowLocal'],
+        properties: {
+          nowLocal: { type: 'string' },
+          messages: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['seq', 'role', 'epochMs', 'localTime', 'preview'],
+              properties: {
+                seq: { type: 'number' },
+                role: { type: 'string' },
+                epochMs: { type: 'number' },
+                localTime: { type: 'string' },
+                preview: { type: 'string' },
+              },
+            },
+          },
+        },
+      },
+      render(_args, value) {
+        const lines = value.messages.map(
+          (row) => `${row.localTime}  ${row.role === 'user' ? '用户' : '我  '}  ${row.preview}`,
+        )
+        return textOutput(
+          `🕒 最近 ${value.messages.length} 条消息（现在 ${value.nowLocal}）\n${lines.join('\n')}`,
+        )
+      },
+    },
+    async execute(args, exec) {
+      const sessionId = sessionOf(exec)
+      const raw = Number(args?.limit)
+      const limit = Number.isFinite(raw) ? Math.min(50, Math.max(1, Math.round(raw))) : 12
+      const persistence = liveCtx().sessionPersistence
+
+      let events = []
+      const handle = await persistence.open(sessionId, 'read')
+      try {
+        const snapshot = await persistence.stat(sessionId).catch(() => undefined)
+        const total = Number(snapshot?.eventCount)
+        // Only the tail matters, so avoid walking a long log from zero.
+        const offset = Number.isFinite(total) && total > 3000 ? total - 3000 : 0
+        const result = await handle.read(offset)
+        events = result?.events ?? []
+      } finally {
+        await handle.close().catch(() => undefined)
+      }
+
+      const rows = []
+      for (const event of events) {
+        if (event?.type !== 'user/message' && event?.type !== 'assistant/message') continue
+        // A user message is stored straight in `data`; an assistant message sits under `data.message`.
+        const isUser = event.type === 'user/message'
+        const payload = isUser ? event.data : event.data?.message
+        // Harness injections (runtime context, reminders) share the user role; they are not talk.
+        const sourceKind = isUser ? event.data?.source?.kind : 'assistant'
+        if (sourceKind === 'runtime-context') continue
+        rows.push({
+          seq: Number(event.seq),
+          role: isUser ? 'user' : 'assistant',
+          epochMs: Number(event.time),
+          localTime: formatLocalTime(new Date(Number(event.time))),
+          preview: previewOf(textOfMessage(payload)),
+        })
+      }
+
+      return { nowLocal: formatLocalTime(), messages: rows.slice(-limit) }
+    },
+  })
+
   // ---- floating panel bridge ---
   // The browser half cannot call host services, so it talks to these same-origin
   // routes: one read (countdown) and one action (pause / resume / cancel). Each
@@ -518,6 +628,7 @@ export function apply(ctx) {
     try {
       const url = new URL(String(req.url ?? '/'), 'http://localhost')
       const now = new Date()
+
 
       if (url.pathname === '/mc-panel-v3/timers' && req.method === 'GET') {
         const sessionId = url.searchParams.get('sessionId') ?? ''

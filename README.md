@@ -13,6 +13,7 @@ A clock / timestamp plugin for DeepSeek Harness — the model gets the current l
 | 每轮对话末尾（Client） | `🕒 09:33:11 → 09:36:57` 该轮的开始/结束本地时间。 |
 | 定时器（Host 工具） | `set_timer` / `list_timers` / `cancel_timer`：模型可以自己定“10 分钟后提醒我”，到点自动把提醒投递回本会话并叫醒模型。 |
 | 计时器（Host 工具） | `start_stopwatch` / `stop_stopwatch`：“我去上个厕所，帮我记多久”——开始计时后不打扰你，你在悬浮面板点「完成」，模型收到用时。 |
+| 历史消息时间（Host 工具） | `message_times`：模型需要“我们几点聊的”“这事做了多久”时，读会话日志里每条消息的真实时间戳，不再凭空猜。 |
 
 - 全部使用 Harness 主题 token（`--dsw-alias-label-secondary`），不写死颜色，深浅色主题自动适配。
 - 读不到时间时**返回 null**，绝不编造时间戳。
@@ -68,7 +69,7 @@ dsh-message-clock/
 Host 半（`index.js`）：
 
 ```js
-export const inject = ['systemPrompt'];
+export const inject = ['systemPrompt', 'tools', 'schedule', 'webServer', 'sessionPersistence'];
 
 export function apply(ctx) {
   ctx.systemPrompt.context({
@@ -76,10 +77,17 @@ export function apply(ctx) {
     order: 60,
     text: () => `当前时间：${formatLocalTime(new Date())}`,
   });
+  ctx.tools.register(setTimer);      // ctx.schedule.create
+  ctx.tools.register(listTimers);    // ctx.schedule.list
+  ctx.tools.register(cancelTimer);   // ctx.schedule.delete
+  ctx.tools.register(messageTimes);  // ctx.sessionPersistence.open(id, 'read')
+  ctx.webServer.register({ kind: 'exact', path: '/mc-panel-v3/timers', handler }); // 面板数据桥
 }
 ```
 
 `ctx.systemPrompt.context()` 的 `text` 是函数，每次组装 prompt 时求值，所以拿到的是**这一步**的时间，而不是会话开始的时间。
+
+所有 Host 资源都通过 `ctx.tools.register` / `ctx.webServer.register` 注册，返回值是 disposer，插件重载时自动回收；跨重载需要保留的状态（暂停表、秒表、路由登记）挂在 `globalThis[Symbol.for('dsh-message-clock.state')]` 上，避免二次加载时重复注册路由。
 
 Client 半（`client.js`）注册两个 Slot：
 
@@ -129,6 +137,25 @@ stop_stopwatch()                            # 模型自己停表（也可指定 
 
 点「丢弃」则作废这条记录。计时**不会**打断你，也不会到点叫你——主动权在你手里。
 
+## 历史消息时间 / Message times
+
+模型上下文里默认只有“现在几点”，没有“上一条消息是几点说的”。需要回溯时，让它查日志：
+
+```text
+message_times(limit: 12)     # 默认 12 条，最多 50
+```
+
+返回最近几条你与助手的真实时间戳：
+
+```text
+🕒 最近 3 条消息（现在 2026-12-02 周三 16:27:15 …）
+2026-12-02 周三 16:20:51 …  用户  加上
+2026-12-02 周三 16:20:51 …  我    [调用 plugin_manager]
+2026-12-02 周三 16:23:13 …  用户  同步就好了…
+```
+
+实现：`ctx.sessionPersistence.open(sessionId, 'read')` 以只读方式打开会话日志（不会抢占其他进程的写所有权），只读末尾 3000 个事件，筛出 `user/message` 与 `assistant/message`；注入的运行时上下文（`source.kind === 'runtime-context'`）会被跳过，不会污染结果。
+
 ## 悬浮倒计时窗 / Floating panel
 
 有定时器在跑时，输入框下方会出现一张固定悬浮卡（也可在右上角收起），每个定时器一行：
@@ -147,13 +174,19 @@ stop_stopwatch()                            # 模型自己停表（也可指定 
 
 - Chat 的消息行类型（`conversation.chat.node`）是封闭集合，无法插入自定义消息行，因此时间戳显示在“轮尾”而不是每条消息旁边。
 - `turnTail` 的时间来自 `TurnLocation` 对象；不同 Harness 版本字段命名可能不同，插件会自适应扫描，读不到时不渲染。
-- 历史消息的**发送时刻**不会进入模型上下文（这是 Harness 的行为，不是本插件能改的）；插件只保证模型知道“现在几点”。
+- 历史消息的**发送时刻**不会自动进入模型上下文（这是 Harness 的行为）；需要精确定位时让模型调用 `message_times` 查日志，它只能看到本会话最近 3000 个事件里的消息。
 - 定时器由宿主进程投递：DSH 完全退出期间到点的提醒要等下次启动才补发，不会弹系统通知。
 - 暂停状态只存在内存里：DSH 重启后，被暂停的定时器不会自动恢复（运行中的定时器不受影响，它们是持久化的）。
 - 计时器（秒表）同样只在内存里：DSH 重启会丢掉正在计时的秒表。
 - 悬浮窗走 `ctx.webServer` 同源路由，因此只在 Web GUI 里可见；升级插件后需要刷新页面（F5）才能看到新的面板 UI。
 
 ## 更新记录 / Changelog
+
+### 1.4.0
+
+- 新增 `message_times` 工具：模型可按需读取本会话最近若干条消息的真实时间戳（发送时刻、角色、预览），回答“我们几点聊的”“这件事做了多久”。
+- 新增 `sessionPersistence` 注入，以只读方式打开会话日志，不干扰正在写入的进程。
+- 已过滤注入的运行时上下文（`source.kind === 'runtime-context'`），结果里只留你与助手的真实发言。
 
 ### 1.3.0
 
